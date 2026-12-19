@@ -14,7 +14,7 @@ from urllib.parse import urlparse, parse_qs
 
 PORT = 8080
 STAVY = {"nic", "otazka", "pripravene", "prijate"}
-stav = {"n": 0, "stav": "nic", "cas": 0}
+stav = {"n": 0, "stav": "nic", "cas": 0, "spravy": {"rezia": None, "javisko": None}}
 zamok = threading.Lock()
 
 STRANKA = """<!DOCTYPE html>
@@ -73,6 +73,18 @@ button:focus-visible{outline:4px solid #fff;outline-offset:3px}
 .chyba{background:var(--hot);color:#fff;border-radius:16px;padding:12px 16px;display:none;font-size:15px}
 .chyba.on{display:block}
 @media(prefers-reduced-motion:reduce){.alarm{animation:none!important}}
+.spravy{border-top:1px solid #ffffff22;padding-top:14px;display:flex;flex-direction:column;gap:10px}
+.spravy form{display:flex;gap:8px}
+.spravy input{flex:1;font:17px/1.2 "Red Hat Text",sans-serif;padding:12px 14px;border-radius:14px;border:2px solid #ffffff33;background:#ffffff10;color:var(--ink);min-height:48px}
+.spravy form button{background:var(--ok);color:#031b1c;font-weight:600;padding:0 18px}
+.rychle{display:flex;flex-wrap:wrap;gap:8px}
+.rychle button{background:#ffffff1a;font-size:15px;padding:6px 12px;min-height:40px;border-radius:999px}
+.moja{font-size:15px;color:var(--dim);margin:0;overflow-wrap:anywhere}
+.banner{position:fixed;left:12px;right:12px;top:12px;z-index:20;display:none;flex-direction:column;gap:12px;background:#fff;color:#0b1433;border-radius:22px;padding:18px 20px;box-shadow:0 10px 40px #000a}
+.banner.on{display:flex}
+.banner small{font-weight:600;color:#2a7f83;font-size:15px}
+.banner .txt{font:700 clamp(22px,6vw,32px)/1.2 "Red Hat Display",sans-serif;overflow-wrap:anywhere}
+.banner button{background:#0b1433;color:#fff;font-weight:600;font-size:19px;padding:12px}
 </style>
 </head>
 <body>
@@ -95,6 +107,11 @@ button:focus-visible{outline:4px solid #fff;outline-offset:3px}
     <button id="tlZrusR" class="zrus" hidden>Zrušiť otázku</button>
     <p class="posledny" id="adresa"></p>
     <p class="posledny" id="posR"></p>
+    <div class="spravy">
+      <form class="fSprava"><input class="inSprava" maxlength="200" placeholder="Správa javisku…" aria-label="Správa javisku"><button>Poslať</button></form>
+      <div class="rychle"><button type="button">Počkajte chvíľu</button><button type="button">Začíname</button><button type="button">Príďte sem, prosím</button></div>
+      <p class="moja"></p>
+    </div>
     <button class="zrus tlTest">Vyskúšať zvuk</button>
   </div>
 </section>
@@ -107,9 +124,20 @@ button:focus-visible{outline:4px solid #fff;outline-offset:3px}
     <div id="jKlud" class="klud"><div class="big">Čakám na réžiu</div><p>Nechajte obrazovku zapnutú. Keď sa réžia opýta, celá obrazovka zabliká (a mobil zavibruje). Javisko nikdy nepípa.</p></div>
     <div id="jOdoslane" class="stav zlta" hidden><div class="big">Odoslané ✓</div><p>Čakám, kým réžia potvrdí prijatie…</p></div>
     <p class="posledny" id="posJ"></p>
+    <div class="spravy">
+      <form class="fSprava"><input class="inSprava" maxlength="200" placeholder="Správa réžii…" aria-label="Správa réžii"><button>Poslať</button></form>
+      <div class="rychle"><button type="button">Ešte 2 minúty</button><button type="button">Máme problém</button><button type="button">Príďte sem, prosím</button></div>
+      <p class="moja"></p>
+    </div>
     <button class="zrus tlTest">Vyskúšať vibrácie</button>
   </div>
 </section>
+
+<div id="banner" class="banner" role="alertdialog" aria-live="assertive">
+  <small id="bOd"></small>
+  <div class="txt" id="bText"></div>
+  <button id="tlPrecitane">OK, prečítané</button>
+</div>
 
 <div id="alarmJ" class="alarm" role="alertdialog" aria-label="Réžia sa pýta">
   <div class="big">RÉŽIA SA PÝTA:<br>PRIPRAVENÍ?</div>
@@ -203,6 +231,46 @@ function zvon(){ pip(); vib() }
 function spustiAlarm(){ if (pipTimer) return; audio(); zvon(); pipTimer = setInterval(zvon, 2000) }
 function zastavAlarm(){ clearInterval(pipTimer); pipTimer = null; try { navigator.vibrate && navigator.vibrate(0) } catch(e){} }
 
+
+// ---- textové správy ----
+// SP.rezia = posledná správa od réžie, SP.javisko = od javiska; {id, text, cas, precitane}
+const SP = { rezia: null, javisko: null };
+const druha = () => rola === "rezia" ? "javisko" : "rezia";
+function prijmiSpravu(od, m){
+  if (!["rezia","javisko"].includes(od) || !m || typeof m.id !== "number" || typeof m.text !== "string") return;
+  const st = SP[od];
+  if (st && (m.id < st.id || (m.id === st.id && (st.precitane || !m.precitane)))) return;
+  const nova = !st || m.id !== st.id;
+  SP[od] = { id: m.id, text: m.text.slice(0, 200), cas: +m.cas || 0, precitane: !!m.precitane };
+  kresliSpravy(nova && od === druha() && !m.precitane);
+}
+function kresliSpravy(upozorni){
+  if (!rola) return;
+  const prisla = SP[druha()], moja = SP[rola];
+  const ukaz = !!(prisla && !prisla.precitane);
+  $("bOd").textContent = rola === "rezia" ? "Správa od javiska" : "Správa od réžie";
+  $("bText").textContent = ukaz ? prisla.text : "";
+  $("banner").classList.toggle("on", ukaz);
+  if (ukaz && upozorni) { vib(); pip() }   // pip() na javisku nič nezahrá
+  const t = moja ? "Vaša správa: „" + moja.text + "“ – " + (moja.precitane ? "prečítané ✓" : "odoslané, ešte neprečítané") : "";
+  document.querySelectorAll(".moja").forEach(p => p.textContent = t);
+}
+document.querySelectorAll(".fSprava").forEach(f => f.addEventListener("submit", e => {
+  e.preventDefault();
+  const inp = f.querySelector(".inSprava"), text = inp.value.trim().slice(0, 200);
+  if (!text || !rola) return;
+  const m = { id: Date.now(), text, cas: Date.now(), precitane: false };
+  prijmiSpravu(rola, m); posliSpravu(rola, m); inp.value = "";
+}));
+document.querySelectorAll(".rychle button").forEach(b => b.addEventListener("click", () => {
+  const inp = b.closest(".spravy").querySelector(".inSprava"); inp.value = b.textContent; inp.focus();
+}));
+$("tlPrecitane").addEventListener("click", () => {
+  const od = druha(), m = SP[od]; if (!m) return;
+  const p = { ...m, precitane: true };
+  prijmiSpravu(od, p); posliSpravu(od, p);
+});
+
 // ---- obrazovka nezhasne ----
 async function drzObrazovku(){
   try { if ("wakeLock" in navigator && !lock) { lock = await navigator.wakeLock.request("screen"); lock.addEventListener("release", () => lock = null) } } catch(e){}
@@ -213,8 +281,8 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 function nastavRolu(r){
   rola = r; store.set("dm-rola", r || "");
   for (const id of ["volba","javisko","rezia"]) $(id).classList.toggle("on", id === (r || "volba"));
-  if (!r) { zastavAlarm(); $("alarmJ").classList.remove("on"); $("alarmR").classList.remove("on"); return }
-  audio(); drzObrazovku(); kresli();
+  if (!r) { zastavAlarm(); $("alarmJ").classList.remove("on"); $("alarmR").classList.remove("on"); $("banner").classList.remove("on"); return }
+  audio(); drzObrazovku(); kresli(); kresliSpravy(false);
 }
 $("rJ").addEventListener("click", () => nastavRolu("javisko"));
 $("rR").addEventListener("click", () => nastavRolu("rezia"));
@@ -234,12 +302,19 @@ const ulozena = store.get("dm-rola");
 if (ulozena === "javisko" || ulozena === "rezia") nastavRolu(ulozena);
 
 // ---- spojenie so serverom na mobile réžie ----
+async function posliSpravu(od, m){
+  try {
+    await fetch("/sprava?od=" + od, { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(m) });
+    chyba("");
+  } catch(e){ chyba("Správa sa neodoslala. Je mobil pripojený na Wi-Fi réžie?") }
+}
 let posledne = 0;
 async function nacitaj(){
   if (zapisujem) return;
   try {
     const r = await fetch("/stav", { cache: "no-store" });
-    prijmi(await r.json()); posledne = Date.now(); spoj("ok", "Spojené");
+    const d = await r.json(); prijmi(d); if (d.spravy) { prijmiSpravu("rezia", d.spravy.rezia); prijmiSpravu("javisko", d.spravy.javisko) }
+    posledne = Date.now(); spoj("ok", "Spojené");
   } catch(e){}
 }
 setInterval(() => { nacitaj(); if (Date.now() - posledne > 3000) spoj("zle", "Bez spojenia – Wi-Fi réžie / Termux") }, 500);
@@ -296,6 +371,23 @@ class Obsluha(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/sprava":
+            od = (parse_qs(u.query).get("od") or [""])[0]
+            try:
+                dlzka = min(int(self.headers.get("Content-Length") or 0), 4000)
+                m = json.loads(self.rfile.read(dlzka).decode("utf-8"))
+                sprava = {"id": int(m["id"]), "text": str(m["text"])[:200], "cas": int(m.get("cas") or 0), "precitane": bool(m.get("precitane"))}
+            except Exception:
+                self._posli(400, "text/plain", "zla sprava"); return
+            if od not in ("rezia", "javisko"):
+                self._posli(400, "text/plain", "zla strana"); return
+            with zamok:
+                stara = stav["spravy"][od]
+                if not stara or sprava["id"] > stara["id"] or (sprava["id"] == stara["id"] and sprava["precitane"]):
+                    stav["spravy"][od] = sprava
+                    print("Sprava od", od + ":", sprava["text"], "(precitane)" if sprava["precitane"] else "", flush=True)
+                self._posli(200, "application/json", json.dumps(stav))
+            return
         if u.path != "/zmen":
             self._posli(404, "text/plain", "nie"); return
         q = parse_qs(u.query)
