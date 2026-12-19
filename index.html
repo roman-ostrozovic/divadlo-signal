@@ -55,17 +55,32 @@ button:focus-visible{outline:4px solid #fff;outline-offset:3px}
 .pozn{font-size:14px;color:var(--dim);text-align:center;margin:0}
 .chyba{background:var(--hot);color:#fff;border-radius:16px;padding:12px 16px;display:none;font-size:15px}
 .chyba.on{display:block}
+#prihlas{justify-content:center;max-width:560px;margin:0 auto}
+#prihlas h1{font-size:clamp(32px,8vw,48px)}
+#prihlas p{color:var(--dim);margin:0}
+#heslo{font:600 22px/1.2 "Red Hat Text",sans-serif;padding:16px;border-radius:16px;border:2px solid var(--dim);background:#ffffff10;color:var(--ink);width:100%}
+#tlHeslo{background:var(--ok);color:#031b1c;font-size:22px;font-weight:600;padding:16px}
+.odhlas{background:none;color:var(--dim);text-decoration:underline;font-size:15px;min-height:44px}
 @media(prefers-reduced-motion:reduce){.alarm{animation:none!important}}
 </style>
 </head>
 <body>
 
-<section id="volba" class="screen on">
+<section id="prihlas" class="screen on">
+  <h1>Heslo skupiny</h1>
+  <p>Zadajte rovnaké heslo na oboch mobiloch. Kto ho nepozná, do vašej komunikácie nevstúpi.</p>
+  <form id="fHeslo"><input id="heslo" type="password" autocomplete="current-password" placeholder="Heslo" aria-label="Heslo skupiny"></form>
+  <button id="tlHeslo">Pokračovať</button>
+  <div class="chyba" id="chybaH"></div>
+</section>
+
+<section id="volba" class="screen">
   <h1>Ktorý mobil je toto?</h1>
   <p>Vyberte raz. Mobil si to zapamätá.</p>
   <button id="rR" class="rola"><b>RÉŽIA</b>Pýta sa javiska, či je pripravené</button>
   <button id="rJ" class="rola"><b>JAVISKO</b>Odpovedá „Javisko pripravené“</button>
   <p class="pozn">Oba mobily musia mať otvorenú túto istú stránku a internet (najlepšie mobilné dáta).</p>
+  <button class="odhlas" id="tlOdhlas">Zmeniť heslo</button>
 </section>
 
 <section id="rezia" class="screen">
@@ -137,8 +152,9 @@ let rola = null;
 let zvukOn = store.get("dm-zvuk") !== "0";
 let ac = null, pipTimer = null, lock = null;
 
+const STAVY = ["nic", "otazka", "pripravene", "prijate"];
 function prijmi(d){
-  if (!d || typeof d.n !== "number" || typeof d.stav !== "string") return;
+  if (!d || typeof d.n !== "number" || !STAVY.includes(d.stav)) return;
   if (d.n < S.n) return;
   if (d.n === S.n && d.stav === S.stav) return;
   S = { n: d.n, stav: d.stav, cas: +d.cas || 0 };
@@ -148,7 +164,7 @@ function prijmi(d){
 async function zapis(stav){
   const novy = { n: S.n + 1, stav, cas: Date.now() };
   prijmi(novy);
-  const text = JSON.stringify(novy);
+  const text = JSON.stringify({ ...novy, sig: await podpis(novy) });
   let poslane = 0;
   for (const k of klienti) if (k.connected) { k.publish(TEMA, text, { qos: 1, retain: true }); poslane++ }
   chyba(poslane ? "" : "Nie je spojenie. Skontrolujte internet (mobilné dáta).");
@@ -214,7 +230,7 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 // ---- voľba roly ----
 function nastavRolu(r){
   rola = r; store.set("dm-rola", r || "");
-  for (const id of ["volba","javisko","rezia"]) $(id).classList.toggle("on", id === (r || "volba"));
+  for (const id of ["prihlas","volba","javisko","rezia"]) $(id).classList.toggle("on", id === (r || "volba"));
   if (!r) { zastavAlarm(); $("alarmJ").classList.remove("on"); $("alarmR").classList.remove("on"); return }
   audio(); drzObrazovku(); kresli();
 }
@@ -232,29 +248,64 @@ document.querySelectorAll(".tlZvuk").forEach(b => b.addEventListener("click", ()
 zvukText();
 addEventListener("pointerdown", audio, true);
 
-const ulozena = store.get("dm-rola");
-if (ulozena === "javisko" || ulozena === "rezia") nastavRolu(ulozena);
 
-// ---- spojenie cez internet (dva verejné servery naraz, pre istotu) ----
-const KOD = (location.hash.slice(1).replace(/[^a-zA-Z0-9-]/g, "") || "1695f73c6e1e");
-const TEMA = "divadlo-signal/" + KOD + "/stav";
+// ---- heslo: z neho sa odvodí tajný kanál aj kľúč na podpisovanie správ ----
 const SERVERY = ["wss://broker.hivemq.com:8884/mqtt", "wss://broker.emqx.io:8084/mqtt"];
 const klienti = [];
+let TEMA = null, KLUC = null;
+const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, "0")).join("");
+async function odvod(heslo){
+  const enc = new TextEncoder();
+  const zaklad = await crypto.subtle.importKey("raw", enc.encode(heslo), "PBKDF2", false, ["deriveBits"]);
+  const bity = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode("divadlo-signal-v1"), iterations: 150000, hash: "SHA-256" }, zaklad, 512);
+  TEMA = "divadlo-signal/" + hex(bity.slice(0, 16)) + "/stav";
+  KLUC = await crypto.subtle.importKey("raw", bity.slice(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+const sprava = d => new TextEncoder().encode(d.n + "|" + d.stav + "|" + d.cas);
+async function podpis(d){ return hex(await crypto.subtle.sign("HMAC", KLUC, sprava(d))) }
+async function overPodpis(d){
+  if (!KLUC || !d || typeof d.sig !== "string" || !/^[0-9a-f]{64}$/.test(d.sig)) return false;
+  const sig = new Uint8Array(d.sig.match(/../g).map(x => parseInt(x, 16)));
+  return crypto.subtle.verify("HMAC", KLUC, sig, sprava(d));
+}
 function stavSpojenia(){
   const ok = klienti.filter(k => k.connected).length;
   ok ? spoj("ok", "Spojené") : spoj("zle", "Bez spojenia – skontrolujte internet");
 }
-if (!window.mqtt) spoj("zle", "Chyba načítania – obnovte stránku");
-else for (const url of SERVERY) {
-  const k = mqtt.connect(url, { clientId: "div-" + Math.random().toString(16).slice(2, 10), clean: true, keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000 });
-  k.on("connect", () => { k.subscribe(TEMA, { qos: 1 }); stavSpojenia() });
-  k.on("close", stavSpojenia);
-  k.on("offline", stavSpojenia);
-  k.on("error", () => {});
-  k.on("message", (t, m) => { try { prijmi(JSON.parse(m.toString())) } catch(e){} });
-  klienti.push(k);
+function pripoj(){
+  if (!window.mqtt) { spoj("zle", "Chyba načítania – obnovte stránku"); return }
+  for (const url of SERVERY) {
+    const k = mqtt.connect(url, { clientId: "div-" + Math.random().toString(16).slice(2, 10), clean: true, keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000 });
+    k.on("connect", () => { k.subscribe(TEMA, { qos: 1 }); stavSpojenia() });
+    k.on("close", stavSpojenia);
+    k.on("offline", stavSpojenia);
+    k.on("error", () => {});
+    k.on("message", async (t, m) => {
+      try { const d = JSON.parse(m.toString()); if (await overPodpis(d)) prijmi(d) } catch(e){}
+    });
+    klienti.push(k);
+  }
+  setTimeout(stavSpojenia, 10000);
 }
-setTimeout(stavSpojenia, 10000);
+let prihlasujem = false;
+async function prihlas(heslo){
+  if (prihlasujem) return false;
+  heslo = (heslo || "").trim();
+  if (heslo.length < 4) { $("chybaH").textContent = "Heslo musí mať aspoň 4 znaky."; $("chybaH").classList.add("on"); return false }
+  if (!window.crypto || !crypto.subtle) { $("chybaH").textContent = "Tento prehliadač nevie šifrovať. Otvorte stránku cez https://"; $("chybaH").classList.add("on"); return false }
+  prihlasujem = true;
+  $("tlHeslo").textContent = "Overujem…";
+  await odvod(heslo);
+  store.set("dm-heslo", heslo);
+  pripoj();
+  const r = store.get("dm-rola");
+  nastavRolu(r === "javisko" || r === "rezia" ? r : null);
+  return true;
+}
+$("tlHeslo").addEventListener("click", () => prihlas($("heslo").value));
+$("fHeslo").addEventListener("submit", e => { e.preventDefault(); prihlas($("heslo").value) });
+$("tlOdhlas").addEventListener("click", () => { store.set("dm-heslo", ""); store.set("dm-rola", ""); location.reload() });
+{ const h = store.get("dm-heslo"); if (h) prihlas(h) }
 }
 </script>
 </body>
